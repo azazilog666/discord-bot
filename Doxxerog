@@ -1,0 +1,160 @@
+import re,os,asyncio
+from collections import deque,defaultdict
+from datetime import datetime,timedelta
+import discord
+from discord.ext import commands,tasks
+
+BOT_NAME="doxxerog🚀"
+BOT_TOKEN=os.environ.get("MTQwNDUwMDE2MDQzMTUyNjAwOQ.G_90nj.rFvo_3yrPWfBN8phP4tilJKgnYsCrh3DTySUvM","MTQwNDUwMDE2MDQzMTUyNjAwOQ.G_90nj.rFvo_3yrPWfBN8phP4tilJKgnYsCrh3DTySUvM")
+MOD_LOG_CHANNEL_ID=None
+ACTION="ban"
+BANNED_WORDS={"badword1","badword2"}
+INVITE_REGEX=re.compile(r"(discord(?:\.gg|app\.com\/invite)\/[A-Za-z0-9\-]+)",re.IGNORECASE)
+URL_REGEX=re.compile(r"https?://\S+|www\.\S+",re.IGNORECASE)
+SPAM_WINDOW_SECONDS=6
+SPAM_MESSAGE_THRESHOLD=5
+MASS_MENTION_THRESHOLD=5
+ANTI_RAID_WINDOW=20
+ANTI_RAID_JOINS_THRESHOLD=6
+SAFE_ROLES=set()
+
+intents=discord.Intents.default()
+intents.message_content=True
+intents.members=True
+intents.guilds=True
+bot=commands.Bot(command_prefix="!",intents=intents,help_command=None)
+recent_messages=defaultdict(lambda:deque())
+recent_joins=defaultdict(lambda:deque())
+
+async def log_action(guild,msg):
+    print(f"[{datetime.utcnow().isoformat()}] {msg}")
+    if MOD_LOG_CHANNEL_ID:
+        ch=guild.get_channel(MOD_LOG_CHANNEL_ID)
+        if ch:
+            try:await ch.send(f"**{BOT_NAME}**: {msg}")
+            except:pass
+
+async def enforce(member,reason):
+    guild=member.guild
+    try:
+        if ACTION=="ban":
+            await guild.ban(member,reason=reason,delete_message_days=1)
+            await log_action(guild,f"BANNED {member} ({member.id}) — {reason}")
+        else:
+            await guild.kick(member,reason=reason)
+            await log_action(guild,f"KICKED {member} ({member.id}) — {reason}")
+    except discord.Forbidden:
+        await log_action(guild,f"Missing permissions to enforce against {member} — {reason}")
+    except Exception as e:
+        await log_action(guild,f"Error enforcing against {member}: {e}")
+
+def is_exempt(member):
+    if member.guild is None:return True
+    if member==member.guild.owner:return True
+    for r in member.roles:
+        if r.id in SAFE_ROLES:return True
+    return False
+
+@bot.event
+async def on_ready():
+    print(f"{BOT_NAME} ready as {bot.user} ({bot.user.id}) ♾️🩸🔐 by 𝓐𝔃𝓪𝔃𝓲𝓵𝓸𝓰666")
+    anti_raid_watch.start()
+
+@bot.event
+async def on_member_join(member):
+    dq=recent_joins[member.guild.id]
+    dq.append(datetime.utcnow())
+    cutoff=datetime.utcnow()-timedelta(seconds=ANTI_RAID_WINDOW)
+    while dq and dq[0]<cutoff:dq.popleft()
+    if len(dq)>=ANTI_RAID_JOINS_THRESHOLD:
+        await log_action(member.guild,f"Possible raid: {len(dq)} joins/{ANTI_RAID_WINDOW}s")
+
+@tasks.loop(seconds=ANTI_RAID_WINDOW)
+async def anti_raid_watch():
+    now=datetime.utcnow()
+    cutoff=now-timedelta(seconds=ANTI_RAID_WINDOW)
+    for gid,dq in list(recent_joins.items()):
+        while dq and dq[0]<cutoff:dq.popleft()
+
+@bot.event
+async def on_message(m):
+    if m.author==bot.user or m.author.bot:return
+    if m.guild is None:return
+    if is_exempt(m.author):return
+    c=(m.content or "").lower()
+    for bw in BANNED_WORDS:
+        if bw in c:
+            await enforce(m.author,f"Banned word: {bw}")
+            try:await m.delete()
+            except:pass
+            return
+    if INVITE_REGEX.search(m.content or "") or "discord.gg/" in (m.content or "").lower():
+        await enforce(m.author,"Invite link")
+        try:await m.delete()
+        except:pass
+        return
+    if URL_REGEX.search(m.content or ""):
+        await enforce(m.author,"External URL")
+        try:await m.delete()
+        except:pass
+        return
+    if m.mentions and len(m.mentions)>=MASS_MENTION_THRESHOLD:
+        await enforce(m.author,f"Mass mentions ({len(m.mentions)})")
+        try:await m.delete()
+        except:pass
+        return
+    now=datetime.utcnow()
+    dq=recent_messages[m.author.id]
+    dq.append(now)
+    cutoff=now-timedelta(seconds=SPAM_WINDOW_SECONDS)
+    while dq and dq[0]<cutoff:dq.popleft()
+    if len(dq)>=SPAM_MESSAGE_THRESHOLD:
+        await enforce(m.author,f"Spam {len(dq)}/{SPAM_WINDOW_SECONDS}s")
+        try:
+            async for msg in m.channel.history(limit=40):
+                if msg.author.id==m.author.id:
+                    try:await msg.delete()
+                    except:pass
+        except:pass
+        dq.clear()
+        return
+    await bot.process_commands(m)
+
+@bot.command(name="setaction")
+@commands.has_permissions(administrator=True)
+async def setaction(ctx,action:str):
+    global ACTION
+    if action.lower() not in("kick","ban"):
+        await ctx.send("kick/ban only");return
+    ACTION=action.lower()
+    await ctx.send(f"ACTION={ACTION}")
+
+@bot.command(name="modlog")
+@commands.has_permissions(administrator=True)
+async def set_modlog(ctx,channel:discord.TextChannel=None):
+    global MOD_LOG_CHANNEL_ID
+    if channel is None:
+        MOD_LOG_CHANNEL_ID=None
+        await ctx.send("modlog disabled")
+    else:
+        MOD_LOG_CHANNEL_ID=channel.id
+        await ctx.send(f"modlog={channel.mention}")
+
+@bot.command(name="whoami")
+async def whoami(ctx):
+    await ctx.send(f"{BOT_NAME} ♾️🩸🔐 by 𝓐𝔃𝓪𝔃𝓲𝓵𝓸𝓰666")
+
+@bot.event
+async def on_command_error(ctx,e):
+    if isinstance(e,commands.MissingPermissions):
+        await ctx.send("no perms")
+    elif isinstance(e,commands.CommandNotFound):
+        pass
+    else:
+        print("error:",e)
+
+if __name__=="__main__":
+    if BOT_TOKEN=="YOUR_BOT_TOKEN_HERE" or not BOT_TOKEN:
+        print("set token first")
+    else:
+        bot.run(BOT_TOKEN)
